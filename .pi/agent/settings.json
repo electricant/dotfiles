@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "0.99.2",
+  "lastChangelogVersion": "1.5.2",
   "theme": "dark",
   "defaultProvider": "ollama-cloud",
   "defaultModel": "nemotron-3-super",
@@ -19,14 +19,20 @@
     "npm:@juicesharp/rpiv-ask-user-question",
     "npm:@juicesharp/rpiv-todo",
     "npm:pi-docparser",
-    "npm:@narumitw/pi-caffeinate",
+    "npm:pi-plan",
     "npm:pi-smart-fetch",
     "npm:pi-smart-web-search",
     "npm:pi-background-tasks",
-    "npm:pi-goal-x",
+    "npm:pi-blackhole",
+    "npm:pi-invisible-continue",
     "npm:pi-extension-nvidia-nim",
     "npm:pi-ollama-cloud",
-    "npm:pi-blackhole",
-    "npm:pi-invisible-continue"
-  ]
+    "npm:pi-experientiallabs"
+  ],
+  "extensionChangelogVersions": {
+    "{\"source\":\"npm:pi-docparser\",\"scope\":\"user\"}": "4.0.0",
+    "{\"source\":\"npm:pi-extension-nvidia-nim\",\"scope\":\"user\"}": "1.18.1",
+    "{\"source\":\"npm:pi-ollama-cloud\",\"scope\":\"user\"}": "0.13.1",
+    "{\"source\":\"npm:pi-blackhole\",\"scope\":\"user\"}": "0.5.17"
+  }
 }
