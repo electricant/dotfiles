@@ -1,0 +1,38 @@
+{
+  "agents": {
+    "title": {
+      "model": "google/gemini-flash-lite-latest"
+    },
+    "general": {
+      "model": "claude-agent/sonnet#high"
+    },
+    "explore": {
+      "model": "claude-agent/sonnet"
+    },
+    "reviewer": {
+      "model": "claude-agent/sonnet#xhigh"
+    },
+    "test-runner": {
+      "model": "opencode/muse-ember-1.1-free"
+    }
+  },
+    "compaction": {
+		"buffer": "25%",
+		"background": false
+  },
+  "mcp": {
+    "servers": {
+      "altium": {
+        "type": "local",
+        "command": [
+          "eda-agent",
+          "serve"
+        ]
+      },
+      "atlassian": {
+        "type": "remote",
+        "url": "https://mcp.atlassian.com/v2/mcp"
+      }
+    }
+  }
+}
