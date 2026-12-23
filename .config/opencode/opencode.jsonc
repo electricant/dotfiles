@@ -1,16 +1,23 @@
 {
   "agents": {
-    "test-runner": {
-      "model": "opencode/muse-ember-1.1-free"
+    "title": {
+      "model": "google/gemini-flash-lite-latest"
     },
     "general": {
-      "model": "claude-agent/sonnet#xhigh"
+      "model": "claude-agent/sonnet#high"
     },
     "explore": {
-      "model": "opencode/deepseek-v4.1-flash-free"
+      "model": "claude-agent/sonnet"
     },
     "reviewer": {
       "model": "claude-agent/sonnet#xhigh"
+    },
+    "test-runner": {
+      "model": "opencode/muse-ember-1.1-free"
     }
+  },
+  "compaction": {
+    "buffer": "25%",
+    "background": false
   }
 }
