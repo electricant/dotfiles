@@ -1,0 +1,16 @@
+{
+  "agents": {
+    "test-runner": {
+      "model": "opencode/muse-ember-1.1-free"
+    },
+    "general": {
+      "model": "claude-agent/sonnet#xhigh"
+    },
+    "explore": {
+      "model": "opencode/deepseek-v4.1-flash-free"
+    },
+    "reviewer": {
+      "model": "claude-agent/sonnet#xhigh"
+    }
+  }
+}
