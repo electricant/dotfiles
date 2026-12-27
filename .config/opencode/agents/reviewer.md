@@ -1,6 +1,6 @@
 ---
 mode: subagent
-description: Reviews finished work with a fresh eye. Use after a non-trivial change, before reporting it as done.
+description: Reviews finished work with a fresh eye. Use after a non-trivial deliverable, before reporting it as done.
 permissions:
   - action: edit
     resource: "*"
