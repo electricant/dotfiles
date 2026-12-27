@@ -19,5 +19,16 @@
   "compaction": {
     "buffer": "25%",
     "background": false
+  },
+  // Built-in cap shrinks 1M Claude windows to 432k; disabled so the limits below apply.
+  "plugins": ["-opencode.provider.claude-context-caps"],
+  "providers": {
+    "claude-agent": {
+      "models": {
+        // 650k window with the 25% buffer: auto compaction near 487k.
+        "opus": { "limit": { "input": 650000 } },
+        "sonnet": { "limit": { "input": 650000 } }
+      }
+    }
   }
 }
