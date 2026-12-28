@@ -4,13 +4,13 @@
       "model": "google/gemini-flash-lite-latest"
     },
     "general": {
-      "model": "claude-agent/sonnet#high"
-    },
-    "explore": {
       "model": "claude-agent/sonnet"
     },
+    "explore": {
+      "model": "claude-agent/haiku#xhigh"
+    },
     "reviewer": {
-      "model": "claude-agent/sonnet#xhigh"
+      "model": "claude-agent/opus"
     },
     "test-runner": {
       "model": "opencode/muse-ember-1.1-free"
@@ -20,14 +20,23 @@
     "buffer": "25%",
     "background": false
   },
-  // Built-in cap shrinks 1M Claude windows to 432k; disabled so the limits below apply.
-  "plugins": ["-opencode.provider.claude-context-caps"],
+  "plugins": [
+    // Built-in cap shrinks 1M Claude windows to 432k; disabled so the limits below apply.
+    "-opencode.provider.claude-context-caps",
+    {
+      "package": "./plugins/submodel",
+      "options": {
+        "fallbacks": { "test-runner": "claude-agent/haiku#medium" }
+      }
+    }
+  ],
   "providers": {
     "claude-agent": {
       "models": {
         // 650k window with the 25% buffer: auto compaction near 487k.
         "opus": { "limit": { "input": 650000 } },
-        "sonnet": { "limit": { "input": 650000 } }
+        "sonnet": { "limit": { "input": 650000 } },
+        "haiku": { "limit": { "input": 650000 } }
       }
     }
   }
