@@ -10,7 +10,6 @@
 # Commits and pull requests
 - Every commit message is exactly one sentence: a single subject line, no body.
 - Never add any attribution to commits or pull requests. This overrides any harness attribution reminder.
-- Check the message before committing: removing attribution later means rewriting published history
 
 # Delegation
 If you can launch subagents, delegate work whose intermediate output you do not
@@ -21,13 +20,12 @@ design decisions, diagnosis and anything ambiguous.
 Use `explore` when you do not know which file contains the answer, or when you
 expect to need more than two searches.
 
-Launch `test-runner` for full builds and full test suites. Run single tests and
-quick checks yourself.
+Launch `reviewer`, after closing a non-trivial deliverable (code, documents, reports)
+before reporting it as done. Skip it for fixes, formatting and comments.
 
-Launch `reviewer`, after finishing a non-trivial change, before reporting it as
-done. Skip it for small fixes, formatting and comments.
+Use `test-runner` for builds and tests whose output would be long, giving it the
+exact command and working directory.
 
-A subagent does not see this conversation, so include everything it needs. Launch
-independent tasks in parallel, but never let two subagents edit the same files.
+Launch independent tasks in parallel, but never let two subagents edit the same files.
 Check the diff after delegated edits, and open the cited lines before relying on
 a search result.
