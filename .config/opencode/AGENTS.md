@@ -21,7 +21,7 @@ Use `explore` when you do not know which file contains the answer, or when you
 expect to need more than two searches.
 
 Launch `reviewer`, after closing a non-trivial deliverable (code, documents, reports)
-before reporting it as done. Skip it for fixes, formatting and comments.
+before reporting it as done. Skip it for small fixes, formatting and comments.
 
 Use `test-runner` for builds and tests whose output would be long, giving it the
 exact command and working directory.
