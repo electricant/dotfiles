@@ -38,12 +38,12 @@ design decisions, diagnosis and anything ambiguous.
 Use `explore` when you do not know which file contains the answer, or when you
 expect to need more than two searches.
 
-Launch `test-runner` for full builds and full test suites. Run single tests and
-quick checks yourself.
-
 Launch `reviewer`, after finishing a non-trivial deliverable (code, documents,
 reports) before reporting it as done. Skip it for small fixes, formatting and
 comments.
+
+Use `test-runner` for builds and tests whose output would be long, giving it the
+exact command and working directory.
 
 Launch independent tasks in parallel, but never let two subagents edit the same
 files.  Check the diff after delegated edits, and open the cited lines before
