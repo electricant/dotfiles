@@ -20,8 +20,20 @@
     "buffer": "25%",
     "background": false
   },
-  // Built-in cap shrinks 1M Claude windows to 432k; disabled so the limits below apply.
-  "plugins": ["-opencode.provider.claude-context-caps"],
+  "plugins": [
+    // Built-in cap shrinks 1M Claude windows to 432k; disabled so the limits below apply.
+    "-opencode.provider.claude-context-caps",
+    {
+      "package": "./plugins/extended-compact",
+      "options": {
+        "auto_memory_on_compaction": true,
+        "auto_memory_model": "claude-agent/haiku",
+        "auto_memory_max_tokens": 3000
+      }
+    }
+  ],
+  // Durable memories saved by extended-compact after compactions.
+  "instructions": ["~/.config/opencode/MEMORY.md"],
   "providers": {
     "claude-agent": {
       "models": {
