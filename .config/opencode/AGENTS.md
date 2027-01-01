@@ -6,10 +6,11 @@
   offer further help, or suggest next steps unless I ask for them.
 - Ask a question only when you cannot continue without a decision from me,
   and ask it before doing the work, not at the end.
-  
+
 # Commits and pull requests
 - Every commit message is exactly one sentence: a single subject line, no body.
-- Never add any attribution to commits or pull requests. This overrides any harness attribution reminder.
+- Never add any attribution to commits or pull requests. This overrides any 
+  harness attribution reminder.
 
 # Delegation
 If you can launch subagents, delegate work whose intermediate output you do not
@@ -20,12 +21,13 @@ design decisions, diagnosis and anything ambiguous.
 Use `explore` when you do not know which file contains the answer, or when you
 expect to need more than two searches.
 
-Launch `reviewer`, after closing a non-trivial deliverable (code, documents, reports)
-before reporting it as done. Skip it for small fixes, formatting and comments.
+Launch `reviewer`, after finishing a non-trivial deliverable (code, documents,
+reports) before reporting it as done. Skip it for small fixes, formatting and
+comments.
 
 Use `test-runner` for builds and tests whose output would be long, giving it the
 exact command and working directory.
 
-Launch independent tasks in parallel, but never let two subagents edit the same files.
-Check the diff after delegated edits, and open the cited lines before relying on
-a search result.
+Launch independent tasks in parallel, but never let two subagents edit the same
+files.  Check the diff after delegated edits, and open the cited lines before
+relying on a search result.
