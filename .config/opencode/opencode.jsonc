@@ -25,6 +25,10 @@
     {
       "package": "./plugins/extended-compact",
       "options": {
+        "auto_prune": true,
+        "auto_prune_max_reread_ratio": 3,
+        "auto_prune_unlimited_above": 0.7,
+        "auto_prune_keep_days": 30,
         "auto_memory_on_compaction": true,
         "auto_memory_model": "claude-agent/haiku",
         "auto_memory_max_tokens": 3000

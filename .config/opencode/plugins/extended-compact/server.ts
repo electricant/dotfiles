@@ -33,9 +33,20 @@
  *   auto_memory_consolidate_floor   a consolidation keeping a smaller share of the memories is rejected (default 0.3,
  *                                   0 to 1)
  *   auto_memory_file                the memory file (default ~/.config/opencode/MEMORY.md)
+ *
+ * Auto prune (on by default; `auto_prune: false` turns it off): in top-level sessions, tool outputs of about 1k tokens
+ * or more get a short ID, and the agent gets two tools. `context_prune` replaces outputs it no longer needs with a
+ * one-line note; `context_recall` reads a pruned output back. A context meter (context size, prunable outputs, cost,
+ * time) is added at the start of each turn and whenever the context grew by 10k tokens. The stored history is never
+ * changed: the plugin rewrites each request in the `context` hook, the same way every time, so providers that resume
+ * a conversation (claude-agent) see one change per prune, not one per request. Pruned outputs are kept in the plugin's
+ * storage until their session has gone unused for `auto_prune_keep_days` (default 30, at least 1). A prune of an output
+ * with more than `auto_prune_max_reread_ratio` times its size after it (default 3; 0: no limit) is refused unless the
+ * agent forces it, until the context reaches `auto_prune_unlimited_above` of the window (default 0.7).
  */
 import { Plugin } from "@opencode/plugin"
 import { chmod, mkdir, readFile, realpath, rename, rm, rmdir, stat, utimes, writeFile } from "node:fs/promises"
+import { createHash } from "node:crypto"
 import { homedir } from "node:os"
 import path from "node:path"
 
@@ -781,10 +792,344 @@ const BACKGROUND_HINT = `Set "compaction": { "background": false } in opencode.j
 
 const SKIPPED = `Compaction completed, but your instructions were skipped: OpenCode reused a background summary written before /${COMMAND}. ${BACKGROUND_HINT}`
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Auto prune: the agent replaces tool outputs it no longer needs with a short note. Pure functions; the wiring is in
+// `setup`.
+
+const PRUNE_TOOL = "context_prune"
+const RECALL_TOOL = "context_recall"
+/** Outputs at least this big (estimated tokens) get an ID and can be pruned; smaller ones save too little. */
+const PRUNE_MIN_TOKENS = 1_000
+/** The meter is added at the start of each turn, and again when the context grew this much since the last one. */
+const METER_GROWTH_TOKENS = 10_000
+/**
+ * A prune of an output with more than this many times its size after it is refused unless forced: the next request
+ * re-reads all of that without the prompt cache. With Anthropic's prices, 3 pays off within about 35 requests.
+ */
+const PRUNE_DEFAULT_MAX_RATIO = 3
+/**
+ * From this share of the context window on, the limit is lifted: a compaction is near, and pruning keeps details a
+ * summary would lose.
+ */
+const PRUNE_DEFAULT_UNLIMITED_ABOVE = 0.7
+/** The meter is shown only when something is cheap to prune, or the context is at least this share of the window. */
+const METER_MIN_SHARE = 0.5
+/** The same threshold in tokens, when the model's window is unknown. */
+const METER_MIN_TOKENS = 100_000
+/** A meter repeats when the context enters another band: a tenth of the window, or this many tokens when it's unknown. */
+const METER_BAND_TOKENS = 50_000
+/**
+ * Ends every note this plugin adds before a step. Some providers join the note and the user's next message into one text
+ * (claude-agent replays them that way), so without a break the two run together.
+ */
+const NOTE_BREAK = "\n\n"
+/** An image counts as this many tokens in the estimate of what follows an output, whatever its bytes. */
+const MEDIA_TOKENS = 1_500
+/** The most text one recall returns. */
+const RECALL_MAX_CHARS = 20_000
+/** A pruned output is kept for recall up to this length. */
+const PRUNE_TEXT_MAX_CHARS = 500_000
+const PRUNE_NOTE_LIMIT = 300
+const DAY_MS = 24 * 60 * 60_000
+/** Prune records of sessions unused for this many days are deleted at startup. */
+const PRUNE_DEFAULT_KEEP_DAYS = 30
+/** A prune record in use is rewritten this often, at most, so the cleanup keeps it. */
+const PRUNE_REFRESH_MS = DAY_MS
+
+export function readPruneSettings(options: Readonly<Record<string, unknown>>) {
+  const keepDays = numberOption(options.auto_prune_keep_days, PRUNE_DEFAULT_KEEP_DAYS, { min: 1 })
+  return {
+    enabled: options.auto_prune !== false,
+    /** Prunes that would take more requests than this to pay off are refused unless forced; 0: no limit. */
+    /** The most tokens after an output, as a multiple of its size, for a prune without force; 0: no limit. */
+    maxRatio: numberOption(options.auto_prune_max_reread_ratio, PRUNE_DEFAULT_MAX_RATIO, { min: 0 }),
+    /** From this share of the context window on, the limit is lifted. */
+    unlimitedAbove: numberOption(options.auto_prune_unlimited_above, PRUNE_DEFAULT_UNLIMITED_ABOVE, { min: 0, max: 1 }),
+    /** Records of sessions unused this long are deleted. */
+    keepMs: keepDays * DAY_MS,
+    /** A record in use is refreshed when older than this: well within `keepMs`, so a session in use never loses it. */
+    refreshMs: Math.min(PRUNE_REFRESH_MS, (keepDays * DAY_MS) / 4),
+  }
+}
+
+/** A pruned output, keyed by its tool call ID. Everything the stub shows comes from here, so it never changes. */
+export type PruneEntry = {
+  readonly handle: string
+  readonly tool: string
+  readonly tokens: number
+  readonly note: string
+  readonly at: number
+}
+
+/** A prunable output in the latest request. */
+export type Visible = {
+  readonly id: string
+  readonly tool: string
+  readonly text: string
+  readonly tokens: number
+  /** Estimated tokens after the output in the request: what a prune makes the next request re-read uncached. */
+  readonly tail: number
+}
+
+/**
+ * Whether pruning the output is within the limit: at most `maxRatio` times its size comes after it, which the next
+ * request would re-read without the prompt cache. Always, when `maxRatio` is 0.
+ */
+export const cheapToPrune = (output: Visible, maxRatio = PRUNE_DEFAULT_MAX_RATIO) =>
+  maxRatio === 0 || output.tail <= maxRatio * output.tokens
+
+type ResultPart = {
+  readonly type: "tool-result"
+  readonly id: string
+  readonly name: string
+  readonly result: { readonly type: string; readonly value: unknown }
+  readonly running?: boolean
+  readonly providerExecuted?: boolean
+}
+
+/** A short, stable ID for a tool call, shown on its output; `pruneMessages` uses a longer one when two collide. */
+export const handleOf = (callID: string, length = 6) =>
+  `o${createHash("sha256").update(callID).digest("hex").slice(0, length)}`
+
+export const formatTokens = (tokens: number) =>
+  tokens >= 1_000 ? `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k` : String(Math.round(tokens))
+
+const isResult = (part: unknown): part is ResultPart =>
+  typeof part === "object" &&
+  part !== null &&
+  (part as { type?: unknown }).type === "tool-result" &&
+  typeof (part as { id?: unknown }).id === "string" &&
+  typeof (part as { result?: unknown }).result === "object" &&
+  (part as { result?: unknown }).result !== null
+
+/** The text of a finished text or content result; undefined for JSON, errors, and results still running. */
+function resultText(part: ResultPart): string | undefined {
+  if (part.running || part.providerExecuted) return undefined
+  const { type, value } = part.result
+  if (type === "text") return typeof value === "string" ? value : undefined
+  if (type !== "content" || !Array.isArray(value)) return undefined
+  const texts = value.flatMap((item: unknown) =>
+    typeof item === "object" &&
+    item !== null &&
+    (item as { type?: unknown }).type === "text" &&
+    typeof (item as { text?: unknown }).text === "string"
+      ? [(item as { text: string }).text]
+      : [],
+  )
+  return texts.length ? texts.join("\n") : undefined
+}
+
+const tagLine = (handle: string, tokens: number) => `[output ${handle} · ~${formatTokens(tokens)} tokens]`
+
+export const stubText = (entry: PruneEntry) =>
+  `[output ${entry.handle} pruned · was ~${formatTokens(entry.tokens)} tokens of ${entry.tool} output · full text: ${RECALL_TOOL} ${entry.handle}]${entry.note ? ` ${entry.note}` : ""}`
+
+/** The ID of the last tool result in the messages: where a session stood when the plugin first saw it. */
+export function lastResultID(messages: readonly unknown[]): string | null {
+  let last: string | null = null
+  for (const message of messages) {
+    const content = (message as { content?: unknown }).content
+    if (Array.isArray(content)) for (const part of content) if (isResult(part)) last = part.id
+  }
+  return last
+}
+
+/**
+ * The request messages with pruned outputs replaced by their stubs and prunable outputs tagged with their ID, plus the
+ * prunable outputs by ID. The result depends only on the messages, `pruned` and `baseline`, so every request shows an
+ * output the same way, and a provider that compares requests (claude-agent) sees a change only when something is
+ * pruned.
+ *
+ * Outputs up to the `baseline` tool result, the session's last when the plugin first saw it, are left untagged:
+ * tagging them would change messages the provider already has, and make it read the whole history again uncached.
+ * Once the baseline result is gone from the history, as after a compaction that doesn't keep it, every output counts.
+ *
+ * An output whose short ID is already taken, by a pruned output or an earlier one in the messages, gets a longer ID.
+ */
+export function pruneMessages(
+  messages: readonly unknown[],
+  pruned: Readonly<Record<string, PruneEntry>>,
+  baseline: string | null = null,
+) {
+  const visible = new Map<string, Visible>()
+  /** Which call each ID belongs to. */
+  const used = new Map<string, string>()
+  for (const [id, entry] of Object.entries(pruned)) used.set(entry.handle, id)
+  const positions = new Map<string, { readonly message: number; readonly part: number }>()
+  let tagging = baseline === null || lastResultID(messages) === null
+  if (!tagging) {
+    const present = messages.some((message) => {
+      const content = (message as { content?: unknown }).content
+      return Array.isArray(content) && content.some((part: unknown) => isResult(part) && part.id === baseline)
+    })
+    tagging = !present
+  }
+  const out = messages.map((message, messageIndex) => {
+    const content = (message as { content?: unknown }).content
+    if (!Array.isArray(content)) return message
+    let changed = false
+    const parts = content.map((part: unknown, partIndex: number) => {
+      if (!isResult(part)) return part
+      if (!tagging) {
+        if (part.id === baseline) tagging = true
+        return part
+      }
+      const entry = pruned[part.id]
+      if (entry) {
+        changed = true
+        return { ...part, result: { type: "text", value: stubText(entry) } }
+      }
+      const text = resultText(part)
+      if (text === undefined) return part
+      const tokens = estimateTokens(text)
+      if (tokens < PRUNE_MIN_TOKENS) return part
+      let handle = handleOf(part.id)
+      const owner = used.get(handle)
+      if (owner !== undefined && owner !== part.id) handle = handleOf(part.id, 12)
+      used.set(handle, part.id)
+      visible.set(handle, { id: part.id, tool: part.name, text, tokens, tail: 0 })
+      positions.set(handle, { message: messageIndex, part: partIndex })
+      changed = true
+      const tag = tagLine(handle, tokens)
+      return part.result.type === "text"
+        ? { ...part, result: { type: "text", value: `${tag}\n${text}` } }
+        : {
+            ...part,
+            result: { type: "content", value: [{ type: "text", text: tag }, ...(part.result.value as unknown[])] },
+          }
+    })
+    return changed ? { ...(message as object), content: parts } : message
+  })
+  if (visible.size) {
+    // What follows each output, estimated from the rewritten messages.
+    const sizes = out.map((message) => {
+      const content = (message as { content?: unknown }).content
+      return Array.isArray(content) ? content.map(partTokens) : [partTokens(content)]
+    })
+    const after: number[] = new Array(out.length + 1).fill(0)
+    for (let index = out.length - 1; index >= 0; index--)
+      after[index] = after[index + 1] + sizes[index].reduce((sum, size) => sum + size, 0)
+    for (const [handle, output] of visible) {
+      const at = positions.get(handle)!
+      const rest = sizes[at.message].slice(at.part + 1).reduce((sum, size) => sum + size, 0)
+      visible.set(handle, { ...output, tail: rest + after[at.message + 1] })
+    }
+  }
+  return { messages: out, visible }
+}
+
+/**
+ * A message part's estimated tokens, from what the model reads: text, tool inputs, and tool results. Provider metadata,
+ * such as reasoning signatures, doesn't count, and images and files count a fixed amount. An estimate only: it never
+ * throws.
+ */
+function partTokens(part: unknown): number {
+  try {
+    if (typeof part === "string") return estimateTokens(part)
+    if (typeof part !== "object" || part === null) return 0
+    const { type, text, input, result } = part as { type?: unknown; text?: unknown; input?: unknown; result?: unknown }
+    if (type === "media" || type === "file" || type === "image") return MEDIA_TOKENS
+    if (typeof text === "string") return estimateTokens(text)
+    if (type === "tool-call") return estimateTokens(JSON.stringify(input) ?? "")
+    if (type === "tool-result" && typeof result === "object" && result !== null) {
+      const value = (result as { value?: unknown }).value
+      if (typeof value === "string") return estimateTokens(value)
+      if (Array.isArray(value)) return value.reduce((sum: number, item: unknown) => sum + partTokens(item), 0)
+      return estimateTokens(JSON.stringify(value) ?? "")
+    }
+    return 0
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Lines of a pruned output: those containing `pattern` (plain text, any case; `|` separates alternatives), or a range,
+ * numbered and cut at `RECALL_MAX_CHARS`.
+ */
+export function recallText(text: string, options: { pattern?: string; offset?: number; limit?: number }) {
+  const lines = text.split("\n")
+  let selected: string[]
+  if (options.pattern) {
+    // Plain text, never a regular expression: a pattern from the model could take the server hours to match.
+    const pattern = options.pattern
+    const needles = pattern
+      .split("|")
+      .map((needle) => needle.trim().toLowerCase())
+      .filter(Boolean)
+    const test = (line: string) => {
+      const lower = line.toLowerCase()
+      return needles.some((needle) => lower.includes(needle))
+    }
+    selected = lines.flatMap((line, index) => (test(line) ? [`${index + 1}: ${line}`] : []))
+    if (selected.length === 0)
+      return `No line matches ${JSON.stringify(pattern)} in the output's ${lines.length} lines.`
+  } else {
+    const start = Math.max(1, Math.floor(options.offset ?? 1))
+    const end = options.limit !== undefined ? start + Math.max(1, Math.floor(options.limit)) - 1 : lines.length
+    selected = lines.slice(start - 1, end).map((line, index) => `${start + index}: ${line}`)
+    if (selected.length === 0) return `The output has ${lines.length} lines.`
+  }
+  const joined = selected.join("\n")
+  return joined.length > RECALL_MAX_CHARS
+    ? `${joined.slice(0, RECALL_MAX_CHARS)}\n[… cut at ${RECALL_MAX_CHARS} characters; narrow it with pattern, offset or limit]`
+    : joined
+}
+
+export function meterText(meter: {
+  readonly context: number
+  readonly window?: number
+  /** Outputs cheap to prune; unset when the plugin hasn't seen a request of the session yet, as right after a reload. */
+  readonly prunable?: number
+  readonly prunableTokens?: number
+  /** The context is so full that any output counts as prunable. */
+  readonly full?: boolean
+  readonly cost?: number
+  readonly turnMs?: number
+}) {
+  const parts = [
+    meter.window
+      ? `context ${formatTokens(meter.context)} of ${formatTokens(meter.window)} tokens (${Math.round((meter.context / meter.window) * 100)}%)`
+      : `context ${formatTokens(meter.context)} tokens`,
+  ]
+  if (meter.prunable !== undefined)
+    parts.push(
+      meter.prunable
+        ? `${meter.prunable} ${meter.prunable === 1 ? "output" : "outputs"} ${meter.full ? "prunable" : "cheap to prune"}, ~${formatTokens(meter.prunableTokens ?? 0)} tokens`
+        : meter.full
+          ? "no prunable outputs"
+          : "nothing cheap to prune",
+    )
+  if (meter.cost) parts.push(`session cost $${meter.cost.toFixed(2)}`)
+  if (meter.turnMs !== undefined && meter.turnMs >= 60_000)
+    parts.push(`this turn ${Math.round(meter.turnMs / 60_000)} min`)
+  return `[Context meter, automatic, not from the user] ${parts.join(" · ")}`
+}
+
+/**
+ * The prune tool's description. It never depends on the settings: a provider that caches the tool list (claude-agent)
+ * would read every open session again uncached whenever it changed. The configured limit shows in refusals instead.
+ */
+const PRUNE_DESCRIPTION = [
+  "Replace tool outputs you no longer need with a one-line note, so every later request carries less context.",
+  `Outputs of about ${formatTokens(PRUNE_MIN_TOKENS)} tokens or more start with a tag such as [output o3fa9c1 · ~3.2k tokens]; pass those IDs.`,
+  "Cost: a prune makes the next request re-read everything after the pruned output once, without the prompt cache, and saves a cached read of the output on every later request. With Anthropic's prices it pays off after about 12 × (tokens after it ÷ its tokens) later requests, so prune an output right after taking what you need from it, while little comes after it.",
+  "Outputs with more after them than the user's limit allows, a multiple of their size, are refused, with the numbers, unless you pass force: true; force is right for an output you are sure will cost attention for many more requests. Near the compaction threshold the limit is lifted.",
+  "Prune several outputs in one call. In each note, keep what you still need: paths, line numbers, key values, conclusions.",
+  `The full text stays available through ${RECALL_TOOL}. A context meter shows the context size and the outputs cheap to prune.`,
+].join(" ")
+
+const RECALL_DESCRIPTION = [
+  `Read back a tool output you pruned with ${PRUNE_TOOL}, by its ID.`,
+  "Pass pattern for the lines containing it (plain text, any case; separate alternatives with |), or offset and limit (line numbers) for a range; with neither, it returns the output from the start.",
+  `Lines are numbered and the result is cut at ${RECALL_MAX_CHARS.toLocaleString("en-US")} characters. The text enters your context again, so ask for the part you need.`,
+].join(" ")
+
 export default Plugin.define({
   id: "extended-compact",
   async setup(ctx) {
     const memory = readMemorySettings(ctx.options ?? {})
+    const prune = readPruneSettings(ctx.options ?? {})
     const pending = new Map<string, Pending>()
     const waits = new Set<AbortController>()
     const lifetime = new AbortController()
@@ -801,22 +1146,24 @@ export default Plugin.define({
     const toast = (sessionID: string, title: string, message: string, variant: ToastVariant) =>
       notes?.events.emit("note", { sessionID, title, message, variant }).catch(() => undefined)
 
-    // --- Auto memory ---
-
     /**
-     * Whether a session's memories count: top-level sessions only. Subagent sessions are task-scoped and their "user" is
-     * the parent agent; home_memory's maintenance sessions are prompted with other sessions' transcripts.
+     * Whether auto memory and auto prune apply to a session: top-level sessions only. Subagent sessions are task-scoped
+     * and their "user" is the parent agent; home_memory's maintenance sessions are prompted with other sessions'
+     * transcripts.
      */
     const topLevel = new Map<string, boolean>()
     const isTopLevel = async (sessionID: string) => {
       const known = topLevel.get(sessionID)
       if (known !== undefined) return known
-      const session = await ctx.session.get({ sessionID }).catch(() => undefined)
+      const lookup = () => ctx.session.get({ sessionID }).catch(() => undefined)
+      const session = (await lookup()) ?? (await lookup())
       if (!session) return false
       const eligible = session.parentID === undefined && session.metadata?.homeMemoryMaintenance !== true
       topLevel.set(sessionID, eligible)
       return eligible
     }
+
+    // --- Auto memory ---
 
     /** The configured memory model when it is available, else the session's current model, else the summary's. */
     const memoryModel = async (
@@ -979,21 +1326,258 @@ export default Plugin.define({
         ),
       )
 
-    // Records queued memory notes in the session before its next model step, without a step of their own.
-    if (memory.enabled)
+    // --- Auto prune ---
+
+    /**
+     * Each session's prune record, loaded from storage on first use: its pruned outputs by tool call ID, and its
+     * baseline (see `pruneMessages`). `baseline` is undefined for a session not seen yet, and for records written before
+     * baselines existed, whose outputs were all tagged; `stored` says which.
+     */
+    type PruneState = {
+      readonly entries: Record<string, PruneEntry>
+      baseline?: string | null
+      stored: boolean
+      /** When the record was last written, so a session in use refreshes it before the cleanup could take it. */
+      updated: number
+    }
+    const pruned = new Map<string, Promise<PruneState>>()
+    /** Each session's prunable outputs in its latest request, by ID: what `context_prune` can prune. */
+    const visible = new Map<string, Map<string, Visible>>()
+    /** Each session's context size after its latest step, from `session.step.ended`. */
+    const usage = new Map<string, number>()
+    /** The context size each session's last meter showed. */
+    const metered = new Map<string, number>()
+    /** What each session's last meter reported, as a key: a meter repeats only when this changes. */
+    const meterShown = new Map<string, string>()
+    const turnStart = new Map<string, number>()
+    /** Storage writes per session, in order. */
+    const saving = new Map<string, Promise<unknown>>()
+    let models:
+      | { readonly at: number; readonly list: Promise<Awaited<ReturnType<typeof ctx.model.list>> | undefined> }
+      | undefined
+
+    const pruneKey = (sessionID: string) => `prune/${sessionID}`
+    const textKey = (sessionID: string, handle: string) => `prune-text/${sessionID}/${handle}`
+
+    const savePruned = (sessionID: string, state: PruneState) => {
+      state.updated = Date.now()
+      const record = {
+        updated: state.updated,
+        entries: state.entries,
+        ...(state.baseline !== undefined ? { baseline: state.baseline } : {}),
+      }
+      const next = (saving.get(sessionID) ?? Promise.resolve()).then(() =>
+        ctx.storage.set(pruneKey(sessionID), record as never),
+      )
+      saving.set(
+        sessionID,
+        next.catch(() => undefined),
+      )
+      return next
+    }
+
+    const loadPruned = (sessionID: string) => {
+      const known = pruned.get(sessionID)
+      if (known) return known
+      const read = () => ctx.storage.get(pruneKey(sessionID))
+      const later = (ms: number) => () => new Promise((resolve) => setTimeout(resolve, ms)).then(read)
+      const loading = read()
+        .catch(later(200))
+        .catch(later(1_000))
+        .then((value): PruneState => {
+          if (typeof value !== "object" || value === null) return { entries: {}, stored: false, updated: 0 }
+          const record = value as { entries?: unknown; baseline?: unknown; updated?: unknown }
+          const entries =
+            typeof record.entries === "object" && record.entries !== null
+              ? (record.entries as Record<string, PruneEntry>)
+              : {}
+          const baseline =
+            typeof record.baseline === "string" || record.baseline === null
+              ? (record.baseline as string | null)
+              : undefined
+          return { entries, baseline, stored: true, updated: typeof record.updated === "number" ? record.updated : 0 }
+        })
+      // A failed read is not remembered, so the next request tries again. Taking it for "no record" would overwrite the
+      // real one.
+      loading.catch(() => {
+        if (pruned.get(sessionID) === loading) pruned.delete(sessionID)
+      })
+      pruned.set(sessionID, loading)
+      return loading
+    }
+
+    /** Rewrites a top-level session's request: stubs for pruned outputs, IDs on prunable ones. */
+    const applyPrune = async (sessionID: string, event: { messages: unknown[] }, remember: boolean) => {
+      let state: PruneState
+      try {
+        state = await loadPruned(sessionID)
+      } catch {
+        // Storage can't be read: this request goes out as it is.
+        return
+      }
+      if (!state.stored) {
+        // First sight of this session: outputs it already has stay as they are.
+        state.stored = true
+        state.baseline = lastResultID(event.messages)
+        void savePruned(sessionID, state).catch(() => undefined)
+      } else if (Date.now() - state.updated > prune.refreshMs) void savePruned(sessionID, state).catch(() => undefined)
+      const result = pruneMessages(event.messages, state.entries, state.baseline ?? null)
+      event.messages = result.messages
+      if (!remember) return
+      visible.delete(sessionID)
+      visible.set(sessionID, result.visible)
+      // Each map holds its outputs' full text, so only the most recently active sessions keep theirs.
+      if (visible.size > 20) visible.delete(visible.keys().next().value as string)
+    }
+
+    /** The session's model window, as OpenCode measures it for compaction, and the session's cost so far. */
+    const sessionModel = async (sessionID: string) => {
+      if (!models || Date.now() - models.at > 5 * 60_000)
+        models = { at: Date.now(), list: ctx.model.list().catch(() => undefined) }
+      const session = await ctx.session.get({ sessionID }).catch(() => undefined)
+      const model = session?.model
+      const found =
+        model && (await models.list)?.data.find((item) => item.providerID === model.providerID && item.id === model.id)
+      const limit = found?.limit
+      const window = limit
+        ? limit.input && limit.context
+          ? Math.min(limit.input, limit.context)
+          : limit.input || limit.context
+        : 0
+      return { window: window > 0 ? window : undefined, cost: session?.cost }
+    }
+    /** Whether the context is so full that the limit is lifted. */
+    const nearlyFull = (context: number | undefined, window: number | undefined) =>
+      context !== undefined && window !== undefined && context >= window * prune.unlimitedAbove
+    /** Whether an output counts as prunable now: within the limit, or the context is nearly full. */
+    const prunableNow = (output: Visible, full: boolean) => full || cheapToPrune(output, prune.maxRatio)
+
+    /** The meter for a session's next step, when one is due: at the start of a turn, or after the context grew. */
+    const meter = async (sessionID: string, first: boolean) => {
+      if (first) turnStart.set(sessionID, Date.now())
+      const context = usage.get(sessionID)
+      if (context === undefined) return undefined
+      const last = metered.get(sessionID)
+      if (!first) {
+        // Mid-turn right after a reload, there is nothing to compare with: wait for the growth rule.
+        if (last === undefined || context < last + METER_GROWTH_TOKENS) {
+          if (last === undefined || context < last) metered.set(sessionID, context)
+          return undefined
+        }
+      }
+      metered.set(sessionID, context)
+      // The step comes before its request is built, so these are the previous request's outputs, less any pruned since.
+      const shown = visible.get(sessionID)
+      const entries = await loadPruned(sessionID).then(
+        (state) => state.entries,
+        () => undefined,
+      )
+      const { window, cost } = await sessionModel(sessionID)
+      const full = nearlyFull(context, window)
+      const outputs =
+        shown && entries
+          ? [...shown.values()].filter((output) => !entries[output.id] && prunableNow(output, full))
+          : undefined
+      // With nothing cheap to prune in a small context, a meter would only add noise to the history.
+      const large = window !== undefined ? context >= window * METER_MIN_SHARE : context >= METER_MIN_TOKENS
+      if (!outputs?.length && !large) return undefined
+      // Repeat only when something reported changed: the band of the context, the outputs cheap to prune, or whether the
+      // limit is lifted. The same line every turn would only add to the history.
+      const band = window !== undefined ? Math.floor((context / window) * 10) : Math.floor(context / METER_BAND_TOKENS)
+      const key = `${band}|${outputs?.length ?? "?"}|${full}`
+      if (meterShown.get(sessionID) === key) return undefined
+      meterShown.set(sessionID, key)
+      const start = turnStart.get(sessionID)
+      return meterText({
+        context,
+        window,
+        prunable: outputs?.length,
+        prunableTokens: outputs?.reduce((sum, output) => sum + output.tokens, 0),
+        full: full || prune.maxRatio === 0,
+        cost,
+        turnMs: start === undefined ? undefined : Date.now() - start,
+      })
+    }
+
+    /** Whether the request rewriting is in place; without it, the tools would have nothing to act on. */
+    let pruning = false
+    /** Child sessions' requests never list the tools, so their tool list stays the same in every request. */
+    const hideTools = (event: { tools: Record<string, unknown> }) => {
+      delete event.tools[PRUNE_TOOL]
+      delete event.tools[RECALL_TOOL]
+    }
+    if (prune.enabled) {
+      // Every agent request of a top-level session is rewritten the same way; child sessions don't get the tools.
+      pruning =
+        (await optional(async () => {
+          await ctx.session.hook("context", async (event) => {
+            if (!(await isTopLevel(event.sessionID))) return hideTools(event)
+            await applyPrune(event.sessionID, event as { messages: unknown[] }, true)
+          })
+          return true
+        })) === true
+      // Side requests read the same history, so they see it the same way.
+      if (pruning)
+        await optional(() =>
+          ctx.session.hook("generate", async (event) => {
+            if (await isTopLevel(event.sessionID))
+              await applyPrune(event.sessionID, event as { messages: unknown[] }, false)
+            else hideTools(event)
+          }),
+        )
+      // Records of sessions unused for `auto_prune_keep_days` go, so storage doesn't grow forever. This runs whenever the
+      // plugin loads, also on a config change; a session in use refreshes its record long before.
+      void (async () => {
+        const cutoff = Date.now() - prune.keepMs
+        let after: string | undefined
+        do {
+          const page = await ctx.storage.scan({ prefix: "prune/", after, limit: 100 })
+          for (const { key, value } of page.entries) {
+            const updated = (value as { updated?: unknown } | null)?.updated
+            if (typeof updated === "number" && updated >= cutoff) continue
+            const sessionID = key.slice("prune/".length)
+            // In use in this process: its record is refreshed on its next request.
+            if (pruned.has(sessionID)) continue
+            let textAfter: string | undefined
+            do {
+              const texts = await ctx.storage.scan({ prefix: `prune-text/${sessionID}/`, after: textAfter, limit: 100 })
+              for (const entry of texts.entries) await ctx.storage.remove(entry.key)
+              textAfter = texts.next
+            } while (textAfter)
+            await ctx.storage.remove(key)
+          }
+          after = page.next
+        } while (after && !lifetime.signal.aborted)
+      })().catch(() => undefined)
+    }
+
+    // Before each model step: queued memory notes, and the context meter when one is due. Both are recorded without a
+    // step of their own.
+    if (memory.enabled || prune.enabled)
       await optional(() =>
-        ctx.session.hook("experimental.step", (event) => {
+        ctx.session.hook("experimental.step", async (event) => {
           const queued = stepNotes.get(event.sessionID)
-          if (!queued) return
-          stepNotes.delete(event.sessionID)
-          event.messages.push(...queued)
+          if (queued) {
+            stepNotes.delete(event.sessionID)
+            event.messages.push(...queued.map((note) => ({ ...note, text: `${note.text}${NOTE_BREAK}` })))
+          }
+          if (!pruning || !(await isTopLevel(event.sessionID))) return
+          const text = await meter(event.sessionID, event.first)
+          if (text) event.messages.push({ text: `${text}${NOTE_BREAK}`, metadata: { "extended-compact": "meter" } })
         }),
       )
 
     // Every summary request of a session with pending instructions gets them, background ones included: a background
     // summary started after the request may be the one the compaction swaps in. With auto memory on, top-level
-    // sessions' summaries are also asked to keep durable facts about the user.
+    // sessions' summaries are also asked to keep durable facts about the user. With auto prune on, pruned outputs stay
+    // pruned in the summary request.
     await ctx.session.hook("compaction", async (event) => {
+      // The summary reads the history as the agent sees it, without what it pruned.
+      if (pruning) {
+        if (await isTopLevel(event.sessionID))
+          await applyPrune(event.sessionID, event as { messages: unknown[] }, false)
+        else hideTools(event)
+      }
       const entry = pending.get(event.sessionID)
       if (entry) {
         entry.hooked.push(Date.now())
@@ -1014,18 +1598,36 @@ export default Plugin.define({
         }),
       )
 
-    // Saves memories after every applied compaction, also one that runs after the turn ended.
-    if (memory.enabled)
+    // Saves memories after every applied compaction, also one that runs after the turn ended, and follows each session's
+    // context size for the meter.
+    if (memory.enabled || prune.enabled)
       void (async () => {
         while (!lifetime.signal.aborted) {
           try {
-            const events = ctx.event.subscribe({ types: ["session.compaction.ended"], signal: lifetime.signal })
+            const events = ctx.event.subscribe({
+              types: prune.enabled ? ["session.compaction.ended", "session.step.ended"] : ["session.compaction.ended"],
+              signal: lifetime.signal,
+            })
             const iterator = events[Symbol.asyncIterator]()
             try {
               while (true) {
                 const next = await iterator.next()
                 if (next.done) break
                 const event = next.value
+                if (event.type === "session.step.ended") {
+                  const tokens = event.data.tokens
+                  usage.set(
+                    event.data.sessionID,
+                    tokens.input + tokens.cache.read + tokens.cache.write + tokens.output + tokens.reasoning,
+                  )
+                  if (usage.size > 200) usage.delete(usage.keys().next().value as string)
+                  continue
+                }
+                // The size before the compaction no longer applies; the next step reports the new one.
+                usage.delete(event.data.sessionID)
+                metered.delete(event.data.sessionID)
+                meterShown.delete(event.data.sessionID)
+                if (!memory.enabled) continue
                 if (
                   event.data.native ||
                   !event.data.text.trim() ||
@@ -1138,6 +1740,161 @@ export default Plugin.define({
       })
     })
 
+    if (pruning)
+      await ctx.tool.transform((tools) => {
+        tools.add({
+          name: PRUNE_TOOL,
+          description: PRUNE_DESCRIPTION,
+          input: {
+            type: "object",
+            properties: {
+              outputs: {
+                type: "array",
+                minItems: 1,
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string", description: "The output's ID from its tag, such as o3fa9c1" },
+                    note: {
+                      type: "string",
+                      description: "What you still need from the output, in a sentence or two. Shown in its place.",
+                    },
+                  },
+                  required: ["id"],
+                  additionalProperties: false,
+                },
+              },
+              force: {
+                type: "boolean",
+                description: "Also prune outputs that would take longer to pay off than the user's limit",
+              },
+            },
+            required: ["outputs"],
+            additionalProperties: false,
+          },
+          options: { codemode: false },
+          execute: async (input, context) => {
+            const sessionID = context.sessionID
+            if (!(await isTopLevel(sessionID))) throw new Error(`${PRUNE_TOOL} only works in top-level sessions`)
+            const outputs = (input as { outputs?: unknown } | null)?.outputs
+            if (!Array.isArray(outputs) || outputs.length === 0) throw new Error("Pass the outputs to prune")
+            const force = (input as { force?: unknown } | null)?.force === true
+            const shown = visible.get(sessionID)
+            if (!shown)
+              throw new Error(
+                "The plugin hasn't seen this session's latest request yet, as after a reload. Try again after your next step.",
+              )
+            const state = await loadPruned(sessionID)
+            const entries = state.entries
+            const size = usage.get(sessionID)
+            const { window } = await sessionModel(sessionID)
+            const full = nearlyFull(size, window)
+            const done: string[] = []
+            const already: string[] = []
+            const unknown: string[] = []
+            const costly: string[] = []
+            const describe = (handle: string, output: Visible) =>
+              `${handle} (~${formatTokens(output.tokens)} tokens, ~${formatTokens(output.tail)} after it)`
+            for (const item of outputs) {
+              const handle = typeof item?.id === "string" ? item.id.trim().replace(/^\[?output\s+/, "") : ""
+              const output = shown.get(handle)
+              if (!output) {
+                if (Object.values(entries).some((entry) => entry.handle === handle)) already.push(handle)
+                else unknown.push(handle || "(empty)")
+                continue
+              }
+              if (entries[output.id]) {
+                already.push(handle)
+                continue
+              }
+              if (!force && !prunableNow(output, full)) {
+                costly.push(describe(handle, output))
+                continue
+              }
+              const note = typeof item?.note === "string" ? item.note.replace(/\s+/g, " ").trim() : ""
+              await ctx.storage.set(
+                textKey(sessionID, handle),
+                output.text.length > PRUNE_TEXT_MAX_CHARS
+                  ? `${output.text.slice(0, PRUNE_TEXT_MAX_CHARS)}\n[… cut at ${PRUNE_TEXT_MAX_CHARS.toLocaleString("en-US")} characters when it was pruned]`
+                  : output.text,
+              )
+              entries[output.id] = {
+                handle,
+                tool: output.tool,
+                tokens: output.tokens,
+                note: note.length > PRUNE_NOTE_LIMIT ? `${note.slice(0, PRUNE_NOTE_LIMIT - 1)}…` : note,
+                at: Date.now(),
+              }
+              done.push(`${handle} (~${formatTokens(output.tokens)} tokens)`)
+            }
+            if (done.length) await savePruned(sessionID, state)
+            if (done.length + already.length + costly.length === 0) {
+              const cheap = [...shown.entries()]
+                .filter(([, output]) => !entries[output.id] && prunableNow(output, full))
+                .sort((a, b) => b[1].tokens - a[1].tokens)
+                .slice(0, 10)
+                .map(([handle, output]) => describe(handle, output))
+              throw new Error(
+                `Unknown output ${unknown.join(", ")}. ${full || prune.maxRatio === 0 ? "Prunable" : "Cheap to prune"} now: ${cheap.length ? cheap.join(", ") : "none"}.`,
+              )
+            }
+            return {
+              content: [
+                done.length
+                  ? `Pruned ${done.join(", ")}. From the next request on, each shows as a one-line note.`
+                  : "",
+                already.length ? `Already pruned: ${already.join(", ")}.` : "",
+                unknown.length ? `Unknown, skipped: ${unknown.join(", ")}.` : "",
+                costly.length ? `Not pruned, too many tokens after, over the user's limit: ${costly.join(", ")}.` : "",
+              ]
+                .filter(Boolean)
+                .join(" "),
+            }
+          },
+        })
+        tools.add({
+          name: RECALL_TOOL,
+          description: RECALL_DESCRIPTION,
+          input: {
+            type: "object",
+            properties: {
+              id: { type: "string", description: "The pruned output's ID, such as o3fa9c1" },
+              pattern: {
+                type: "string",
+                description: "Only lines containing this text, in any case; separate alternatives with |",
+              },
+              offset: { type: "integer", minimum: 1, description: "First line to return" },
+              limit: { type: "integer", minimum: 1, description: "Number of lines to return" },
+            },
+            required: ["id"],
+            additionalProperties: false,
+          },
+          options: { codemode: false },
+          execute: async (input, context) => {
+            const sessionID = context.sessionID
+            if (!(await isTopLevel(sessionID))) throw new Error(`${RECALL_TOOL} only works in top-level sessions`)
+            const given = (input ?? {}) as { id?: unknown; pattern?: unknown; offset?: unknown; limit?: unknown }
+            const handle = typeof given.id === "string" ? given.id.trim() : ""
+            const text = await ctx.storage.get(textKey(sessionID, handle)).catch(() => undefined)
+            if (typeof text !== "string") {
+              const { entries } = await loadPruned(sessionID)
+              throw new Error(
+                Object.values(entries).some((entry) => entry.handle === handle)
+                  ? `The full text of ${handle} is no longer kept`
+                  : `No pruned output ${handle || "(empty)"} in this session`,
+              )
+            }
+            return {
+              content: recallText(text, {
+                pattern: typeof given.pattern === "string" && given.pattern ? given.pattern : undefined,
+                offset: typeof given.offset === "number" ? given.offset : undefined,
+                limit: typeof given.limit === "number" ? given.limit : undefined,
+              }),
+            }
+          },
+        })
+      })
+
     return () => {
       lifetime.abort("unload")
       for (const controller of waits) controller.abort("unload")
@@ -1146,6 +1903,13 @@ export default Plugin.define({
       topLevel.clear()
       evidence.clear()
       stepNotes.clear()
+      pruned.clear()
+      visible.clear()
+      usage.clear()
+      metered.clear()
+      meterShown.clear()
+      turnStart.clear()
+      saving.clear()
       void notes?.dispose()
     }
   },
